@@ -120,3 +120,101 @@ def test_mixed_delays(monkeypatch, remove_while_sleeping):
 
     q.close()
     assert q.get() is None
+
+
+def test_close_wakes_all_waiting_consumers():
+    q = DelayedQueue[str](0.1)
+    results: list[str | None] = []
+    results_lock = threading.Lock()
+    ready = threading.Barrier(3)
+
+    def _consumer() -> None:
+        ready.wait(timeout=2.0)
+        res = q.get()
+        with results_lock:
+            results.append(res)
+
+    threads = [threading.Thread(target=_consumer, daemon=True) for _ in range(2)]
+    for t in threads:
+        t.start()
+
+    ready.wait(timeout=2.0)
+    time.sleep(0.01)
+    q.close()
+
+    for t in threads:
+        t.join(timeout=2.0)
+        assert not t.is_alive()
+    assert results == [None, None]
+
+
+def test_close_during_delayed_get_returns_none(monkeypatch):
+    q = DelayedQueue[str](0.25)
+    q.put("item", delay=True)
+
+    entered_sleep = threading.Event()
+    allow_wakeup = threading.Event()
+    orig_sleep = delayed_queue.time.sleep
+
+    def synchronized_sleep(secs: float) -> None:
+        entered_sleep.set()
+        assert allow_wakeup.wait(timeout=2.0)
+        orig_sleep(secs)
+
+    monkeypatch.setattr(delayed_queue.time, "sleep", synchronized_sleep)
+
+    results: list[str | None] = []
+
+    def _consumer() -> None:
+        results.append(q.get())
+
+    t = threading.Thread(target=_consumer, daemon=True)
+    t.start()
+    assert entered_sleep.wait(timeout=2.0)
+    q.close()
+    allow_wakeup.set()
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert results == [None]
+
+
+def test_requeued_same_object_honors_new_delay(monkeypatch):
+    now = 0.0
+    sleeps: list[float] = []
+    entered_first_sleep = threading.Event()
+    allow_first_wakeup = threading.Event()
+
+    def fake_sleep(seconds: float) -> None:
+        nonlocal now
+        start = now
+        sleeps.append(seconds)
+        if len(sleeps) == 1:
+            entered_first_sleep.set()
+            assert allow_first_wakeup.wait(timeout=2.0)
+        now = max(now, start + seconds)
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=fake_sleep)
+    monkeypatch.setattr(delayed_queue, "time", clock)
+
+    q = DelayedQueue[object](1.0)
+    item = object()
+    q.put(item, delay=True)
+
+    results: list[object | None] = []
+
+    def _consumer() -> None:
+        results.append(q.get())
+
+    t = threading.Thread(target=_consumer, daemon=True)
+    t.start()
+
+    assert entered_first_sleep.wait(timeout=2.0)
+    now = 0.5
+    assert q.remove(lambda x: x is item) is item
+    q.put(item, delay=True)
+    allow_first_wakeup.set()
+
+    t.join(timeout=2.0)
+    assert not t.is_alive()
+    assert results == [item]
+    assert sleeps == [1.0, 0.5]
