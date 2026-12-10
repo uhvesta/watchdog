@@ -32,18 +32,16 @@ class DelayedQueue(Generic[T]):
 
     def put(self, element: T, *, delay: bool = False) -> None:
         """Add element to queue."""
-        self._lock.acquire()
-        self._queue.append((element, time.monotonic() if delay else 0.0, delay))
-        self._not_empty.notify()
-        self._lock.release()
+        with self._not_empty:
+            self._queue.append((element, time.monotonic() if delay else 0.0, delay))
+            self._not_empty.notify()
 
     def close(self) -> None:
         """Close queue, indicating no more items will be added."""
-        self._closed = True
-        # Interrupt the blocking _not_empty.wait() call in get
-        self._not_empty.acquire()
-        self._not_empty.notify()
-        self._not_empty.release()
+        with self._not_empty:
+            self._closed = True
+            # Interrupt the blocking _not_empty.wait() calls in get
+            self._not_empty.notify_all()
 
     def clear(self) -> None:
         """Discard all queued elements."""
@@ -56,29 +54,34 @@ class DelayedQueue(Generic[T]):
         """
         while True:
             # wait for element to be added to queue
-            self._not_empty.acquire()
-            while len(self._queue) == 0 and not self._closed:
-                self._not_empty.wait()
+            with self._not_empty:
+                while len(self._queue) == 0 and not self._closed:
+                    self._not_empty.wait()
 
-            if self._closed:
-                self._not_empty.release()
-                return None
-            head, insert_time, delay = self._queue[0]
-            if not delay:
-                self._queue.popleft()
-                self._not_empty.release()
-                return head
-            self._not_empty.release()
+                if self._closed:
+                    return None
+                entry = self._queue[0]
+                head, insert_time, delay = entry
+                if not delay:
+                    self._queue.popleft()
+                    return head
 
             # wait for delay if required
             time_left = insert_time + self.delay - time.monotonic()
             while time_left > 0:
+                with self._not_empty:
+                    if self._closed:
+                        return None
+                    if len(self._queue) == 0 or self._queue[0] is not entry:
+                        break
                 time.sleep(time_left)
                 time_left = insert_time + self.delay - time.monotonic()
 
             # return element if it's still in the queue
             with self._lock:
-                if len(self._queue) > 0 and self._queue[0][0] is head:
+                if self._closed:
+                    return None
+                if len(self._queue) > 0 and self._queue[0] is entry:
                     self._queue.popleft()
                     return head
 
