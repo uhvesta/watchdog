@@ -571,11 +571,17 @@ class BaseObserver(EventDispatcher):
     def on_thread_start(self) -> None:
         """Start all scheduled emitters before the observer thread begins dispatching."""
         with self._lock:
-            for emitter in self._emitters.copy():
+            emitters = list(self._emitters)
+            for emitter in emitters:
                 try:
                     emitter.start()
-                except Exception:
-                    self._remove_emitter(emitter)
+                except BaseException:
+                    # Roll back all scheduled watches/emitters so partial startup never
+                    # leaks running emitter threads, OS resources, or unrestartable threads.
+                    self._handlers.clear()
+                    self._watches.clear()
+                    self._detach_emitters()
+                    self._stop_and_join_emitters(emitters)
                     raise
 
     def __enter__(self) -> Self:

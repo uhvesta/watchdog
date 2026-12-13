@@ -132,6 +132,57 @@ def test_start_failure_should_not_prevent_further_try(observer):
     assert len(observer.emitters) == 1
 
 
+def test_partial_start_failure_stops_started_emitters_and_allows_retry():
+    class IdleEmitter(EventEmitter):
+        def queue_events(self, timeout: float) -> None:
+            self.stopped_event.wait(timeout)
+
+    obs = BaseObserver(IdleEmitter, timeout=0.05)
+    obs.schedule(FileSystemEventHandler(), "/first")
+    obs.schedule(FileSystemEventHandler(), "/second")
+    obs.schedule(FileSystemEventHandler(), "/third")
+    initial_emitters = list(obs.emitters)
+    assert len(initial_emitters) == 3
+
+    start_calls = 0
+    orig_start = IdleEmitter.start
+
+    def fail_on_second_start(self: IdleEmitter) -> None:
+        nonlocal start_calls
+        start_calls += 1
+        if start_calls == 2:
+            error = OSError("Mock'ed!")
+            raise error
+        orig_start(self)
+
+    try:
+        with patch.object(IdleEmitter, "start", new=fail_on_second_start), pytest.raises(OSError, match="Mock'ed!"):
+            obs.start()
+
+        assert not obs.is_alive()
+        assert all(not emitter.is_alive() for emitter in initial_emitters)
+        assert len(obs.emitters) == 0
+        assert not obs._watches  # noqa: SLF001
+        assert not obs._handlers  # noqa: SLF001
+
+        # Subsequent start() must not fail with "threads can only be started once".
+        obs.start()
+        assert obs.is_alive()
+        assert len(obs.emitters) == 0
+
+        obs.schedule(FileSystemEventHandler(), "/recovered")
+        assert len(obs.emitters) == 1
+        assert next(iter(obs.emitters)).is_alive()
+    finally:
+        for emitter in initial_emitters:
+            emitter.stop()
+            with contextlib.suppress(RuntimeError):
+                emitter.join(timeout=2)
+        obs.stop()
+        with contextlib.suppress(RuntimeError):
+            obs.join(timeout=2)
+
+
 def test_schedule_failure_should_not_prevent_future_schedules(observer):
     observer.start()
 
