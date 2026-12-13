@@ -35,6 +35,7 @@ import contextlib
 import errno
 import os
 import sys
+from collections import defaultdict
 from stat import S_ISDIR
 from typing import TYPE_CHECKING
 
@@ -91,21 +92,6 @@ class DirectorySnapshotDiff:
             def get_inode(directory: DirectorySnapshot, full_path: bytes | str) -> int | tuple[int, int]:
                 return directory.inode(full_path)
 
-        if ignore_device:
-            # Retain each snapshot's canonical path when hard links share an inode.
-            ref_paths = {ref.inode(path)[0]: ref.path(ref.inode(path)) for path in ref.paths}
-            snapshot_paths = {snapshot.inode(path)[0]: snapshot.path(snapshot.inode(path)) for path in snapshot.paths}
-
-            def get_ref_path(uid: tuple[int, int]) -> bytes | str | None:
-                return ref.path(uid) or ref_paths.get(uid[0])
-
-            def get_snapshot_path(uid: tuple[int, int]) -> bytes | str | None:
-                return snapshot.path(uid) or snapshot_paths.get(uid[0])
-
-        else:
-            get_ref_path = ref.path
-            get_snapshot_path = snapshot.path
-
         def is_same_entry(ref_path: bytes | str, new_path: bytes | str) -> bool:
             # A file cannot be renamed into a directory or vice versa (#303).
             if ref.isdir(ref_path) != snapshot.isdir(new_path):
@@ -129,44 +115,29 @@ class DirectorySnapshotDiff:
                 created.add(path)
                 deleted.add(path)
 
-        # find moved paths
+        # Match disappeared and newly appeared paths sharing the same inode/entry
+        # regardless of how many hard links exist or in what order listdir yielded them.
+        deleted_by_inode: defaultdict[int | tuple[int, int], list[bytes | str]] = defaultdict(list)
+        for path in sorted(deleted, key=os.fsencode):
+            deleted_by_inode[get_inode(ref, path)].append(path)
+
+        created_by_inode: defaultdict[int | tuple[int, int], list[bytes | str]] = defaultdict(list)
+        for path in sorted(created, key=os.fsencode):
+            created_by_inode[get_inode(snapshot, path)].append(path)
+
         moved: set[tuple[bytes | str, bytes | str]] = set()
-        for path in set(deleted):
-            inode = ref.inode(path)
-            new_path = get_snapshot_path(inode)
-            # Only treat this as a move if the inode is now reachable through a
-            # genuinely new path. A symlink (or hard link) shares its target's
-            # inode, so ``new_path`` may still point at the unchanged target,
-            # which is not a move.
-            if (
-                new_path
-                and (new_path not in ref.paths or ref.inode(new_path) != inode)
-                and is_same_entry(path, new_path)
-            ):
-                # file is not deleted but moved
-                deleted.remove(path)
-                moved.add((path, new_path))
-
-        for path in set(created):
-            inode = snapshot.inode(path)
-            old_path = get_ref_path(inode)
-            # Only treat this as a move if the inode's previous path is really
-            # gone. A symlink (or hard link) shares its target's inode, so
-            # ``old_path`` may still exist with that inode, which means this is a
-            # creation, not a move.
-            if (
-                old_path
-                and (old_path not in snapshot.paths or snapshot.inode(old_path) != inode)
-                and is_same_entry(old_path, path)
-            ):
-                created.remove(path)
-                moved.add((old_path, path))
-
-        # A hard link can make the two inode lookups select different paths.
-        # A move found in either pass must not also remain a create or delete.
-        for old_path, new_path in moved:
-            deleted.discard(old_path)
-            created.discard(new_path)
+        for inode, old_paths in deleted_by_inode.items():
+            new_paths = created_by_inode.get(inode)
+            if not new_paths:
+                continue
+            for old_path in old_paths:
+                for idx, new_path in enumerate(new_paths):
+                    if old_path != new_path and is_same_entry(old_path, new_path):
+                        new_paths.pop(idx)
+                        deleted.remove(old_path)
+                        created.remove(new_path)
+                        moved.add((old_path, new_path))
+                        break
 
         # find modified paths
         # first check paths that have not moved

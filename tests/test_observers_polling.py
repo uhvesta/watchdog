@@ -307,6 +307,27 @@ def test_hard_link_rename_emits_only_move(p, source, destination):
     assert events == [FileMovedEvent(p(source), p(destination))]
 
 
+def test_hard_link_rename_emits_only_move_independent_of_listdir_order(p):
+    touch(p("a"))
+    try:
+        os.link(p("a"), p("z"))
+    except OSError as e:
+        pytest.skip(f"Hard links are unavailable: {e}")
+
+    queue = Queue()
+    emitter = Emitter(queue, ObservedWatch(p(""), recursive=True))
+    emitter.on_thread_start()
+    mv(p("a"), p("m"))
+    emitter.queue_events(0)
+    events = []
+    while not queue.empty():
+        event, _ = queue.get_nowait()
+        if not event.is_directory:
+            events.append(event)
+
+    assert events == [FileMovedEvent(p("a"), p("m"))]
+
+
 @pytest.mark.parametrize(
     ("was_dir", "deleted_cls", "created_cls"),
     [(False, FileDeletedEvent, DirCreatedEvent), (True, DirDeletedEvent, FileCreatedEvent)],
