@@ -610,6 +610,46 @@ def test_hard_link_rename_has_no_duplicate_create_or_delete(p, ignore_device, so
     assert diff.files_created == []
 
 
+@pytest.mark.parametrize("ignore_device", [False, True])
+def test_hard_link_rename_independent_of_listdir_order(p, ignore_device):
+    touch(p("a"))
+    try:
+        os.link(p("a"), p("z"))
+    except OSError as e:
+        pytest.skip(f"Hard links are unavailable: {e}")
+
+    ref = DirectorySnapshot(p(""))
+    mv(p("a"), p("m"))
+    snapshot = DirectorySnapshot(p(""))
+    diff = DirectorySnapshotDiff(ref, snapshot, ignore_device=ignore_device)
+
+    assert diff.files_moved == [(p("a"), p("m"))]
+    assert diff.files_deleted == []
+    assert diff.files_created == []
+
+
+@pytest.mark.parametrize("ignore_device", [False, True])
+def test_hard_link_rename_when_surviving_link_sorts_last(p, ignore_device):
+    touch(p("a"))
+    try:
+        os.link(p("a"), p("z"))
+    except OSError as e:
+        pytest.skip(f"Hard links are unavailable: {e}")
+
+    def listdir(path):
+        with os.scandir(path) as entries:
+            yield from sorted(entries, key=lambda entry: entry.name)
+
+    ref = DirectorySnapshot(p(""), listdir=listdir)
+    mv(p("a"), p("m"))
+    snapshot = DirectorySnapshot(p(""), listdir=listdir)
+    diff = DirectorySnapshotDiff(ref, snapshot, ignore_device=ignore_device)
+
+    assert diff.files_moved == [(p("a"), p("m"))]
+    assert diff.files_deleted == []
+    assert diff.files_created == []
+
+
 @pytest.mark.skipif(platform.is_windows(), reason="Creating symlinks requires privileges on Windows.")
 def test_symlink_loop_is_not_retraversed(p):
     # A symlink pointing at an ancestor must not replay the whole tree at
